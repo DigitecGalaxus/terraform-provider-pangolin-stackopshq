@@ -19,7 +19,7 @@ func applyIDPReadResponse(prior IDPResourceModel, idp *client.IDP, cfg *client.I
 	prior.Name = types.StringValue(idp.Name)
 	prior.AutoProvision = types.BoolValue(idp.AutoProvision)
 	prior.Tags = types.StringValue(idp.Tags)
-	prior.Variant = types.StringValue(normalizeIDPVariant(idp.Variant))
+	prior.Variant = types.StringValue(normalizeIDPVariant(cfg.Variant))
 	prior.ClientID = types.StringValue(cfg.ClientID)
 	prior.AuthURL = types.StringValue(cfg.AuthURL)
 	prior.TokenURL = types.StringValue(cfg.TokenURL)
@@ -35,11 +35,11 @@ func TestIDP_ReadMapping_PreservesClientSecret(t *testing.T) {
 		IDPId:         5,
 		Name:          "google",
 		Type:          "oidc",
-		Variant:       "google",
 		AutoProvision: true,
 		Tags:          "prod",
 	}
 	cfg := &client.IDPOidcConfig{
+		Variant:  "google",
 		ClientID: "cid", ClientSecret: "ignored-server-value",
 		AuthURL: "https://a", TokenURL: "https://t",
 		IdentifierPath: "sub", EmailPath: "email", NamePath: "name",
@@ -171,8 +171,8 @@ func TestNormalizeIDPVariant(t *testing.T) {
 
 func TestIDP_TripleJSONRoundTrip(t *testing.T) {
 	raw := `{
-		"idp": {"idpId":5,"name":"google","type":"oidc","variant":"google","autoProvision":true,"tags":"prod"},
-		"idpOidcConfig": {"clientId":"cid","clientSecret":"s","authUrl":"https://a","tokenUrl":"https://t","identifierPath":"sub","emailPath":"email","namePath":"name","scopes":"openid email profile"}
+		"idp": {"idpId":5,"name":"google","type":"oidc","autoProvision":true,"tags":"prod"},
+		"idpOidcConfig": {"variant":"google","clientId":"cid","clientSecret":"s","authUrl":"https://a","tokenUrl":"https://t","identifierPath":"sub","emailPath":"email","namePath":"name","scopes":"openid email profile"}
 	}`
 	// Reproduces the anonymous-struct shape used by client.GetIDP -
 	// keeping the shape here (rather than importing it) tests that
@@ -184,8 +184,16 @@ func TestIDP_TripleJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if out.IDP.IDPId != 5 || out.IDP.Name != "google" || out.IDP.Variant != "google" {
+	if out.IDP.IDPId != 5 || out.IDP.Name != "google" {
 		t.Errorf("IDP block lost: %+v", out.IDP)
+	}
+	// The single GET never populates the idp block's variant - it is a
+	// column of idpOidcConfig and only the LIST endpoints project it up.
+	if out.IDP.Variant != "" {
+		t.Errorf("IDP.Variant should stay empty on a single GET, got %q", out.IDP.Variant)
+	}
+	if out.IDPOidcConfig.Variant != "google" {
+		t.Errorf("variant lost from the OIDC block: %q", out.IDPOidcConfig.Variant)
 	}
 	if out.IDPOidcConfig.ClientID != "cid" ||
 		out.IDPOidcConfig.EmailPath != "email" ||
@@ -263,5 +271,27 @@ func TestIDPOidcConfig_UnmarshalNominal(t *testing.T) {
 	if c.IdentifierPath != "sub" || c.EmailPath != "email" ||
 		c.NamePath != "name" || c.Scopes != "openid" {
 		t.Errorf("OIDC config path tag drift: %+v", c)
+	}
+}
+
+// TestIDP_VariantSourcedFromOidcConfig is the regression guard for the
+// mapping side of the same defect: a Google or Azure IdP read back
+// through the single GET carries its variant on the OIDC config block
+// only. Sourcing it from the idp block yielded an empty variant for
+// every provider, so any configuration declaring variant = "google"
+// showed a permanent diff.
+func TestIDP_VariantSourcedFromOidcConfig(t *testing.T) {
+	for _, variant := range []string{"oidc", "google", "azure"} {
+		t.Run(variant, func(t *testing.T) {
+			// The idp block deliberately carries no variant - that is
+			// the real shape of the single GET.
+			idp := &client.IDP{IDPId: 5, Name: "n", Type: "oidc"}
+			cfg := &client.IDPOidcConfig{Variant: variant, ClientID: "cid"}
+
+			m := applyIDPReadResponse(IDPResourceModel{}, idp, cfg)
+			if got := m.Variant.ValueString(); got != variant {
+				t.Errorf("Variant = %q, want %q", got, variant)
+			}
+		})
 	}
 }
